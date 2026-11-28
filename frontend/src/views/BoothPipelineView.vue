@@ -92,22 +92,73 @@
             <span v-if="event.extra?.node_name" class="event-detail">
               {{ event.extra.node_name }}
             </span>
+            <span v-if="event.extra?.redeemed_receipt" class="event-detail">
+              核销回执 {{ event.extra.redeemed_receipt }}
+            </span>
           </article>
         </div>
         <p v-else class="empty-state">暂无执行事件记录</p>
       </section>
     </div>
+
+    <!-- 签收底联核对：按原登记编号还原当时展位、已通过检查点与核销去向 -->
+    <section class="info-card receipt-card">
+      <h4>签收底联核对</h4>
+      <p class="page-desc">输入原签收票登记编号（如 CHEC-0006），核对当时展位、已通过检查点与核销去向</p>
+      <form class="filter-bar" @submit.prevent="lookupReceipt">
+        <label class="filter-item">
+          <span>回执编号</span>
+          <input
+            v-model="receiptNo"
+            placeholder="输入验收回执登记编号"
+            data-testid="receipt-input"
+          />
+        </label>
+        <button class="btn primary" data-testid="receipt-query" type="submit">核对底联</button>
+      </form>
+      <p v-if="receiptError" class="error-text">{{ receiptError }}</p>
+      <dl v-if="receipt" class="receipt-detail">
+        <div><dt>回执编号</dt><dd>{{ receipt.register_no }}</dd></div>
+        <div><dt>当前所属展位</dt><dd>{{ receipt.booth_no }}</dd></div>
+        <div><dt>签收时展位</dt><dd>{{ receipt.booth_no_at_signoff || '无签收凭据' }}</dd></div>
+        <div><dt>签收时班组</dt><dd>{{ receipt.team_at_signoff || '—' }}</dd></div>
+        <div><dt>当时已通过检查点</dt>
+          <dd>
+            <span v-if="!receipt.passed_safety_points?.length">无记录</span>
+            <span v-for="point in receipt.passed_safety_points" :key="point.id" class="point-tag">
+              {{ point.register_no }} {{ point.point }}
+            </span>
+          </dd>
+        </div>
+        <div><dt>当前状态</dt><dd>{{ receipt.current_status }}</dd></div>
+        <div>
+          <dt>核销去向</dt>
+          <dd :class="receipt.redeemed ? 'text-danger' : 'text-success'">
+            {{ receipt.redeemed ? `已被交场单 ${receipt.redeemed_by_handover} 核销` : '未核销，可用于交场' }}
+          </dd>
+        </div>
+      </dl>
+    </section>
   </section>
 </template>
 
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { fetchBoothHistory, issueChangeOrder, signoffChecklist, confirmHandover } from '@/api/exhibition-client'
-import type { ExhibitionHistory } from '@/data/exhibition-types'
+import {
+  fetchBoothHistory,
+  issueChangeOrder,
+  signoffChecklist,
+  confirmHandover,
+  verifyReceipt,
+} from '@/api/exhibition-client'
+import type { ExhibitionHistory, ReceiptAudit } from '@/data/exhibition-types'
 
 const boothNo = ref('BOOT-A01')
 const history = ref<ExhibitionHistory | null>(null)
 const errorMessage = ref('')
+const receiptNo = ref('CHEC-0006')
+const receipt = ref<ReceiptAudit | null>(null)
+const receiptError = ref('')
 
 const basicInfo = computed(() => {
   const booth = history.value?.booth
@@ -133,6 +184,21 @@ async function queryHistory() {
     history.value = result
   } catch (e) {
     errorMessage.value = e instanceof Error ? e.message : '查询失败'
+  }
+}
+
+async function lookupReceipt() {
+  receiptError.value = ''
+  receipt.value = null
+  const registerNo = receiptNo.value.trim()
+  if (!registerNo) {
+    receiptError.value = '请输入回执登记编号'
+    return
+  }
+  try {
+    receipt.value = await verifyReceipt(registerNo)
+  } catch (e) {
+    receiptError.value = e instanceof Error ? e.message : '回执核对失败'
   }
 }
 </script>
@@ -161,4 +227,22 @@ async function queryHistory() {
 .event-detail { color: #52c41a; }
 .text-success { color: #52c41a; }
 .text-danger { color: #f5222d; }
+.receipt-card { margin-top: 24px; }
+.receipt-detail { margin: 12px 0 0; }
+.receipt-detail > div {
+  display: flex;
+  gap: 12px;
+  padding: 6px 0;
+  border-bottom: 1px solid #eee;
+}
+.receipt-detail dt { min-width: 130px; color: #666; font-size: 13px; }
+.receipt-detail dd { margin: 0; font-size: 13px; }
+.point-tag {
+  display: inline-block;
+  margin-right: 8px;
+  padding: 2px 8px;
+  background: #e6f7ff;
+  border-radius: 4px;
+  color: #1890ff;
+}
 </style>

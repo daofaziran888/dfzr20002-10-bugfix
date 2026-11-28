@@ -209,7 +209,8 @@ class TestCrossModuleServiceValidation(unittest.TestCase):
         svc = service_for("handover")
         values = {
             "交出班组": "测试", "接收人员": "测试",
-            "遗留事项": "NONEXISTENT-BOOTH", "交接时刻": "2026-09-20"
+            "所属展位": "NONEXISTENT-BOOTH", "遗留事项": "测试交接",
+            "交接时刻": "2026-09-20"
         }
         errors = svc.validate_entry(values)
         booth_errors = [e for e in errors if "不存在" in e]
@@ -270,9 +271,9 @@ class TestFullDataFlowChain(unittest.TestCase):
         # 验收清单：4条
         self.assertEqual(len(snapshot["checklists"]), 4)
 
-        # 安全巡检：1条
+        # 安全巡检：1条，按所属展位关联到 BOOT-A01
         self.assertEqual(len(snapshot["safeties"]), 1)
-        self.assertEqual(snapshot["safeties"][0]["检查点位"], "BOOT-A01")
+        self.assertEqual(snapshot["safeties"][0]["所属展位"], "BOOT-A01")
 
         # 交场单：1单
         self.assertEqual(len(snapshot["handovers"]), 1)

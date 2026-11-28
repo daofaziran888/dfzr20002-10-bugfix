@@ -283,13 +283,29 @@ def check_safety_gate(booth_no: str) -> dict[str, Any]:
 
 # ---------- 验收签收门禁 ----------
 
+def _booth_of_checklist(item: dict[str, Any]) -> str:
+    """验收项关联展位只取“所属展位”；“负责班组”是班组名，不能当展位号。"""
+    return str(item.get("所属展位", "")).strip()
+
+
 def validate_checklist_signoff(checklist_id: int) -> dict[str, Any]:
-    """验收签收前检查：安全巡检未通过时对应验收项不可签收。"""
+    """验收签收前检查：所属展位的安全巡检必须全部通过。
+
+    按展位而不是负责班组关联巡检：同一班组负责多个展位时，各展位的
+    巡检独立判定，班组改名也不会让未通过巡检的展位被漏查而误签收。
+    """
     item = store.find("checklist", checklist_id)
     if item is None:
         return {"ok": False, "reason": f"验收项 {checklist_id} 不存在"}
 
-    booth_no = str(item.get("负责班组", ""))
+    booth_no = _booth_of_checklist(item)
+    if not booth_no:
+        return {"ok": False,
+                "reason": f"验收项「{item.get('验收条目', '')}」未登记所属展位，无法核对巡检，不可签收"}
+    if store.find_booth(booth_no) is None:
+        return {"ok": False,
+                "reason": f"验收项「{item.get('验收条目', '')}」所属展位 {booth_no} 不存在，不可签收"}
+
     safety_result = check_safety_gate(booth_no)
     if not safety_result["ok"]:
         return {
@@ -298,18 +314,109 @@ def validate_checklist_signoff(checklist_id: int) -> dict[str, Any]:
             "safety_check": safety_result,
         }
 
-    return {"ok": True, "reason": "巡检已通过，可以签收", "item": item, "safety_check": safety_result}
+    return {"ok": True, "reason": "巡检已通过，可以签收", "item": item,
+            "booth_no": booth_no, "safety_check": safety_result}
+
+
+def record_checklist_signoff(item: dict[str, Any], safety_result: dict[str, Any]) -> None:
+    """签收时固化回执凭据：所属展位与当时已通过的检查点都写进事件日志，
+    后续即使班组/点位字段改名，值班员仍可凭登记编号核对当时展位与检查点。"""
+    passed_points = [
+        {"id": insp.get("id"), "point": insp.get("检查点位", ""),
+         "register_no": insp.get("登记编号", "")}
+        for insp in store.booth_safety(str(item.get("所属展位", "")))
+        if insp.get("status") == "已确认"
+    ]
+    store.event_log.record(
+        module="checklist",
+        entry_id=int(item.get("id", 0)),
+        action="签收验收",
+        after=copy.deepcopy(item),
+        extra={
+            "booth_no": str(item.get("所属展位", "")),
+            "register_no": str(item.get("登记编号", "")),
+            "team": str(item.get("负责班组", "")),
+            "passed_safety_points": passed_points,
+            "safety_validated": True,
+        },
+    )
+
+
+def verify_receipt(register_no: str) -> dict[str, Any]:
+    """按原签收票（登记编号）核对当时展位与已通过检查点。
+
+    字段改名导致的历史误签不会自动成为交场凭据：本函数只还原事实，
+    是否能核销由 validate_handover 结合当前展位状态另行判定。
+    """
+    item = None
+    for row in store.rows("checklist"):
+        if str(row.get("登记编号", "")) == register_no:
+            item = row
+            break
+    if item is None:
+        return {"ok": False, "reason": f"验收回执 {register_no} 不存在"}
+
+    signoff_events = [
+        e for e in store.event_log.for_module("checklist", int(item.get("id", 0)))
+        if e["action"] == "签收验收"
+    ]
+    latest = signoff_events[-1] if signoff_events else None
+    extra = latest.get("extra", {}) if latest else {}
+    redeemed = store.voucher_redeemed_by(int(item.get("id", 0)))
+    return {
+        "ok": True,
+        "register_no": register_no,
+        "checklist_id": item.get("id"),
+        "booth_no": str(item.get("所属展位", "")),
+        "booth_no_at_signoff": extra.get("booth_no", ""),
+        "team_at_signoff": extra.get("team", ""),
+        "passed_safety_points": extra.get("passed_safety_points", []),
+        "signed": item.get("status") == "已确认",
+        "current_status": item.get("status", ""),
+        "redeemed": redeemed is not None,
+        "redeemed_by_handover": redeemed.get("handover_id") if redeemed else None,
+    }
 
 
 # ---------- 交场门禁 ----------
 
+def _booth_of_handover(handover: dict[str, Any]) -> str:
+    """交场单关联展位只取“所属展位”；“遗留事项”是自由文本说明。"""
+    return str(handover.get("所属展位", "")).strip()
+
+
+def _booth_available_receipts(booth_no: str) -> list[dict[str, Any]]:
+    """列出展位当前可用（已签收且未被任何交场单核销）的验收回执。"""
+    receipts: list[dict[str, Any]] = []
+    for item in store.booth_checklist(booth_no):
+        if item.get("status") != "已确认":
+            continue
+        if store.voucher_redeemed_by(int(item.get("id", 0))) is not None:
+            continue
+        receipts.append(item)
+    receipts.sort(key=lambda r: str(r.get("登记编号", "")))
+    return receipts
+
+
 def validate_handover(handover_id: int) -> dict[str, Any]:
-    """交场确认必须消费验收清单的完整结论，未签收的验收项导致交场被拒。"""
+    """交场门禁，按交场单的“所属展位”独立判定，不再借用班组/遗留事项字段。
+
+    两道门禁：
+    1. 该展位自己的验收项必须全部签收、安全巡检全部通过（按旧验收项和
+       所属展位巡检查验收回执，同名班组的其他展位不参与）；
+    2. 必须有一张该展位的、未被其他交场单核销的合格回执供本单核销，
+       同一回执不能核销两次。
+    """
     handover = store.find("handover", handover_id)
     if handover is None:
         return {"ok": False, "reason": f"交场单 {handover_id} 不存在"}
 
-    booth_no = str(handover.get("遗留事项", ""))
+    booth_no = _booth_of_handover(handover)
+    if not booth_no:
+        return {"ok": False, "reason": f"交场单 {handover_id} 未登记所属展位，无法核对验收回执"}
+    if store.find_booth(booth_no) is None:
+        return {"ok": False, "reason": f"交场单 {handover_id} 所属展位 {booth_no} 不存在"}
+
     checklist_items = store.booth_checklist(booth_no)
     unsigned: list[dict[str, Any]] = []
     for item in checklist_items:
@@ -317,6 +424,7 @@ def validate_handover(handover_id: int) -> dict[str, Any]:
             unsigned.append({
                 "id": item.get("id"),
                 "item": item.get("验收条目", ""),
+                "register_no": item.get("登记编号", ""),
                 "status": item.get("status", ""),
             })
 
@@ -328,26 +436,69 @@ def validate_handover(handover_id: int) -> dict[str, Any]:
             "checklist_total": len(checklist_items),
         }
 
+    safety_result = check_safety_gate(booth_no)
+    if not safety_result["ok"]:
+        return {
+            "ok": False,
+            "reason": f"展位 {booth_no} 安全巡检未通过，交场被拒绝",
+            "safety_check": safety_result,
+            "checklist_total": len(checklist_items),
+        }
+
+    available = _booth_available_receipts(booth_no)
+    if not available:
+        return {
+            "ok": False,
+            "reason": f"展位 {booth_no} 没有可用的验收回执（已签收回执均已被其他交场单核销），交场被拒绝",
+            "checklist_total": len(checklist_items),
+            "available_receipts": [],
+        }
+
+    chosen = available[0]
     return {
         "ok": True,
-        "reason": "验收清单全部签收，可以交场",
+        "reason": "验收清单全部签收、巡检通过且有未核销回执，可以交场",
         "handover": handover,
+        "booth_no": booth_no,
         "checklist_total": len(checklist_items),
+        "receipt_register_no": chosen.get("登记编号", ""),
+        "receipt_checklist_id": chosen.get("id"),
+        "available_receipts": [
+            {"id": r.get("id"), "register_no": r.get("登记编号", ""),
+             "item": r.get("验收条目", "")}
+            for r in available
+        ],
+        "safety_check": safety_result,
     }
 
 
 def do_handover(handover_id: int) -> dict[str, Any]:
-    """执行交场确认（含验收门禁校验）。"""
+    """执行交场确认（含验收门禁与回执核销，一票一销，不可重复核销）。"""
+    handover = store.find("handover", handover_id)
+    if handover is None:
+        return {"ok": False, "reason": f"交场单 {handover_id} 不存在"}
+
+    # 已交场的单子重复请求走幂等，不再二次核销任何回执
+    if handover.get("status") == "已确认":
+        return {"ok": True, "reason": "交场单已确认（幂等返回）", "handover": handover,
+                "idempotent": True}
+
     validation = validate_handover(handover_id)
     if not validation["ok"]:
         return validation
 
-    handover = store.find("handover", handover_id)
     before_state = copy.deepcopy(handover)
+    receipt_id = int(validation["receipt_checklist_id"])
+    receipt_no = str(validation["receipt_register_no"])
+    if not store.redeem_voucher(receipt_id, handover_id, receipt_no):
+        return {"ok": False,
+                "reason": f"验收回执 {receipt_no} 已被其他交场单核销，不能重复使用",
+                "booth_no": validation.get("booth_no", "")}
+
     handover["status"] = "已确认"
     handover["pending"] = False
 
-    booth_no = str(handover.get("遗留事项", ""))
+    booth_no = _booth_of_handover(handover)
     store.event_log.record(
         module="handover",
         entry_id=handover_id,
@@ -355,9 +506,12 @@ def do_handover(handover_id: int) -> dict[str, Any]:
         before=before_state,
         after=copy.deepcopy(handover),
         extra={"booth_no": booth_no, "checklist_validated": True,
-                "checklist_total": validation.get("checklist_total", 0)},
+                "checklist_total": validation.get("checklist_total", 0),
+                "redeemed_receipt": receipt_no,
+                "redeemed_checklist_id": receipt_id},
     )
-    return {"ok": True, "reason": "交场完成", "handover": handover, "validation": validation}
+    return {"ok": True, "reason": f"交场完成，已核销验收回执 {receipt_no}",
+            "handover": handover, "validation": validation}
 
 
 # ---------- 变更传播与回退 ----------
@@ -384,13 +538,15 @@ def propagate_change_order(change_id: int) -> dict[str, Any]:
                 node["abnormal"] = True
                 affected_nodes.append({"id": node.get("id"), "name": node.get("节点名称", "")})
 
-        # 标记验收项需重新验收
+        # 标记验收项需重新验收（按所属展位匹配，不能按负责班组名匹配）
         checklist_items = store.rows("checklist")
         for item in checklist_items:
-            if str(item.get("负责班组", "")) == booth_no and item.get("status") == "已确认":
+            if str(item.get("所属展位", "")).strip() == booth_no and item.get("status") == "已确认":
                 item["status"] = "待确认"
                 item["pending"] = True
                 item["abnormal"] = True
+                # 回退后原回执失效：释放核销占用，重新签收后才能用于重新交场
+                store.release_voucher(int(item.get("id", 0)))
                 affected_checklists.append({"id": item.get("id"), "item": item.get("验收条目", "")})
 
     before_state = copy.deepcopy(change)
@@ -608,7 +764,7 @@ def handover_schedule_info(handover_id: int) -> dict[str, Any]:
         if schedule.get("status") == "已确认":
             active_schedule = schedule
             break
-    booth_no = str(handover.get("遗留事项", ""))
+    booth_no = _booth_of_handover(handover)
     booth = store.find_booth(booth_no) if booth_no else None
     return {
         "ok": True,

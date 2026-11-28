@@ -84,3 +84,17 @@ export interface HandoverResult {
   handover?: Record<string, unknown>
   validation?: Record<string, unknown>
 }
+
+export interface ReceiptAudit {
+  ok: boolean
+  register_no: string
+  checklist_id: number
+  booth_no: string
+  booth_no_at_signoff: string
+  team_at_signoff: string
+  passed_safety_points: { id: number; point: string; register_no: string }[]
+  signed: boolean
+  current_status: string
+  redeemed: boolean
+  redeemed_by_handover: number | null
+}

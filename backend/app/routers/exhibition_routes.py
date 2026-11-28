@@ -61,7 +61,7 @@ def booth_power_quota(booth_no: str) -> dict:
 
 @exhibition_router.post("/checklist/{checklist_id}/signoff")
 def checklist_signoff(checklist_id: int) -> dict:
-    """验收签收：巡检通过才能签收验收项。"""
+    """验收签收：所属展位巡检通过才能签收，并固化回执凭据。"""
     validation = exhibition.validate_checklist_signoff(checklist_id)
     if not validation["ok"]:
         raise HTTPException(status_code=400, detail=validation["reason"])
@@ -69,7 +69,17 @@ def checklist_signoff(checklist_id: int) -> dict:
     item = exhibition.store.find("checklist", checklist_id)
     item["status"] = "已确认"
     item["pending"] = False
+    exhibition.record_checklist_signoff(item, validation.get("safety_check", {}))
     return {"ok": True, "reason": "签收完成", "item": item, "validation": validation}
+
+
+@exhibition_router.get("/receipts/{register_no}")
+def verify_receipt(register_no: str) -> dict:
+    """按原签收票登记编号核对当时展位与已通过检查点、核销去向。"""
+    result = exhibition.verify_receipt(register_no)
+    if not result["ok"]:
+        raise HTTPException(status_code=404, detail=result["reason"])
+    return result
 
 
 @exhibition_router.post("/handover/{handover_id}/confirm")

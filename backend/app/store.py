@@ -82,6 +82,9 @@ class MemoryStore:
             else:
                 self._id_counters[name] = 0
         self.event_log = EventLog()
+        # 已被交场核销的验收回执：{验收项 id: {"handover_id": 交场单 id, "登记编号": ...}}
+        # 同一回执只能核销一次，第二张交场单再引用时必须被拒绝。
+        self._redeemed_vouchers: dict[int, dict[str, Any]] = {}
         # 索引：展位编号 → 展位记录
         self._booth_index: dict[str, dict[str, Any]] = {}
         for row in self._tables.get("booth", []):
@@ -93,22 +96,22 @@ class MemoryStore:
             booth_no = str(row.get("所属展位", ""))
             if booth_no:
                 self._booth_electrical_index.setdefault(booth_no, []).append(row)
-        # 展位 → 安全巡检索引
+        # 展位 → 安全巡检索引（按所属展位，不能按检查点位名称）
         self._booth_safety_index: dict[str, list[dict[str, Any]]] = {}
         for row in self._tables.get("safety", []):
-            booth_no = str(row.get("检查点位", ""))
+            booth_no = str(row.get("所属展位", ""))
             if booth_no:
                 self._booth_safety_index.setdefault(booth_no, []).append(row)
-        # 展位 → 验收清单索引
+        # 展位 → 验收清单索引（按所属展位，负责班组是班组名不是展位，不能用来关联）
         self._booth_checklist_index: dict[str, list[dict[str, Any]]] = {}
         for row in self._tables.get("checklist", []):
-            booth_no = str(row.get("负责班组", ""))
+            booth_no = str(row.get("所属展位", ""))
             if booth_no:
                 self._booth_checklist_index.setdefault(booth_no, []).append(row)
-        # 展位 → 交场单索引
+        # 展位 → 交场单索引（按所属展位，不能复用“遗留事项”自由文本字段）
         self._booth_handover_index: dict[str, list[dict[str, Any]]] = {}
         for row in self._tables.get("handover", []):
-            booth_no = str(row.get("遗留事项", ""))
+            booth_no = str(row.get("所属展位", ""))
             if booth_no:
                 self._booth_handover_index.setdefault(booth_no, []).append(row)
 
@@ -166,6 +169,27 @@ class MemoryStore:
     def booth_handover(self, booth_no: str) -> list[dict[str, Any]]:
         return self._booth_handover_index.get(booth_no, [])
 
+    # ---------- 验收回执核销 ----------
+
+    def voucher_redeemed_by(self, checklist_id: int) -> dict[str, Any] | None:
+        """返回核销该验收回执的交场信息；未核销返回 None。"""
+        record = self._redeemed_vouchers.get(checklist_id)
+        return copy.deepcopy(record) if record else None
+
+    def redeem_voucher(self, checklist_id: int, handover_id: int, register_no: str) -> bool:
+        """核销验收回执。已被任何交场单核销过则返回 False，防止一票两销。"""
+        if checklist_id in self._redeemed_vouchers:
+            return False
+        self._redeemed_vouchers[checklist_id] = {
+            "handover_id": handover_id,
+            "登记编号": register_no,
+        }
+        return True
+
+    def release_voucher(self, checklist_id: int) -> None:
+        """交场撤回/变更回退时释放回执，使其可被重新交场再次核销。"""
+        self._redeemed_vouchers.pop(checklist_id, None)
+
     def rebuild_indices(self) -> None:
         """重建所有跨模块索引（在数据变更后调用）。"""
         self._booth_index = {}
@@ -179,17 +203,17 @@ class MemoryStore:
                 self._booth_electrical_index.setdefault(booth_no, []).append(row)
         self._booth_safety_index = {}
         for row in self._tables.get("safety", []):
-            booth_no = str(row.get("检查点位", ""))
+            booth_no = str(row.get("所属展位", ""))
             if booth_no:
                 self._booth_safety_index.setdefault(booth_no, []).append(row)
         self._booth_checklist_index = {}
         for row in self._tables.get("checklist", []):
-            booth_no = str(row.get("负责班组", ""))
+            booth_no = str(row.get("所属展位", ""))
             if booth_no:
                 self._booth_checklist_index.setdefault(booth_no, []).append(row)
         self._booth_handover_index = {}
         for row in self._tables.get("handover", []):
-            booth_no = str(row.get("遗留事项", ""))
+            booth_no = str(row.get("所属展位", ""))
             if booth_no:
                 self._booth_handover_index.setdefault(booth_no, []).append(row)
 

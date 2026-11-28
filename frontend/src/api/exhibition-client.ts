@@ -1,6 +1,12 @@
 /** 跨模块会展引擎 API：执行历史、配额视图、进度推进等。 */
 import { request } from './client'
-import type { ExhibitionHistory, QuotaSummary, DAGStatus, HandoverResult } from '@/data/exhibition-types'
+import type {
+  ExhibitionHistory,
+  QuotaSummary,
+  DAGStatus,
+  HandoverResult,
+  ReceiptAudit,
+} from '@/data/exhibition-types'
 
 const EXHIBITION_BASE = '/api/exhibition'
 
@@ -28,6 +34,12 @@ export async function signoffChecklist(checklistId: number): Promise<{ ok: boole
 
 export async function confirmHandover(handoverId: number): Promise<HandoverResult> {
   const response = await request(`${EXHIBITION_BASE}/handover/${handoverId}/confirm`, { method: 'POST' })
+  return await response.json()
+}
+
+export async function verifyReceipt(registerNo: string): Promise<ReceiptAudit> {
+  const response = await request(`${EXHIBITION_BASE}/receipts/${encodeURIComponent(registerNo)}`)
+  if (!response.ok) throw new Error('回执核对失败')
   return await response.json()
 }
 
